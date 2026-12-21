@@ -14,8 +14,8 @@ from aiogram.types import (
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_ТОКЕН")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-TON_WALLET = os.getenv("TON_WALLET", "UQВСТАВЬ_АДРЕС_КОШЕЛЬКА")
-TON_RUB_RATE = float(os.getenv("TON_RUB_RATE", "500"))
+CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "")
+CRYPTO_PAY_API = "https://pay.crypt.bot/api"
 SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/actg_shop_bot")
 DB_PATH = "shop.db"
 
@@ -32,6 +32,11 @@ FLAGS = {
 }
 
 
+def fmt_ton(val: float) -> str:
+    s = f"{val:.4f}".rstrip("0").rstrip(".")
+    return s if s else "0"
+
+
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
@@ -39,7 +44,8 @@ async def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 country TEXT NOT NULL,
                 flag TEXT DEFAULT '🏳️',
-                price INTEGER NOT NULL,
+                price_stars INTEGER NOT NULL,
+                price_ton REAL NOT NULL,
                 data TEXT NOT NULL,
                 sold INTEGER DEFAULT 0
             )
@@ -49,10 +55,10 @@ async def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
                 country TEXT,
-                price INTEGER,
+                price_stars INTEGER,
+                price_ton REAL,
                 data TEXT,
                 method TEXT,
-                status TEXT DEFAULT 'paid',
                 created_at TEXT
             )
         """)
@@ -60,8 +66,16 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 lang TEXT DEFAULT 'ru',
-                only_available INTEGER DEFAULT 0,
-                max_price INTEGER DEFAULT 0
+                max_stars INTEGER DEFAULT 0
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS pending_ton (
+                invoice_id TEXT PRIMARY KEY,
+                user_id INTEGER,
+                country TEXT,
+                price_stars INTEGER,
+                price_ton REAL
             )
         """)
         await db.commit()
@@ -69,12 +83,12 @@ async def init_db():
 
 async def get_user(user_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT lang, only_available, max_price FROM users WHERE user_id=?", (user_id,))
+        cur = await db.execute("SELECT lang, max_stars FROM users WHERE user_id=?", (user_id,))
         row = await cur.fetchone()
         if not row:
             await db.execute("INSERT INTO users (user_id) VALUES (?)", (user_id,))
             await db.commit()
-            return ("ru", 0, 0)
+            return ("ru", 0)
         return row
 
 
@@ -86,34 +100,34 @@ async def update_user(user_id: int, **kwargs):
         await db.commit()
 
 
-async def add_account(country: str, price: int, data: str):
+async def add_account(country: str, price_stars: int, price_ton: float, data: str):
     flag = FLAGS.get(country.strip(), "🏳️")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT INTO accounts (country, flag, price, data) VALUES (?, ?, ?, ?)",
-            (country.strip(), flag, price, data.strip())
+            "INSERT INTO accounts (country, flag, price_stars, price_ton, data) VALUES (?, ?, ?, ?, ?)",
+            (country.strip(), flag, price_stars, price_ton, data.strip())
         )
         await db.commit()
 
 
 async def get_catalog(user_id: int):
-    lang, only_avail, max_price = await get_user(user_id)
-    sql = "SELECT country, flag, price, COUNT(*) FROM accounts WHERE sold=0"
+    lang, max_stars = await get_user(user_id)
+    sql = "SELECT country, flag, price_stars, price_ton, COUNT(*) FROM accounts WHERE sold=0"
     params = []
-    if max_price and max_price > 0:
-        sql += " AND price<=?"
-        params.append(max_price)
-    sql += " GROUP BY country, flag, price ORDER BY price ASC"
+    if max_stars and max_stars > 0:
+        sql += " AND price_stars<=?"
+        params.append(max_stars)
+    sql += " GROUP BY country, flag, price_stars, price_ton ORDER BY price_stars ASC"
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(sql, params)
         return await cur.fetchall()
 
 
-async def buy_account(country: str, price: int, user_id: int, method: str):
+async def buy_account(country: str, price_stars: int, price_ton: float, user_id: int, method: str):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT id, data FROM accounts WHERE country=? AND price=? AND sold=0 LIMIT 1",
-            (country, price)
+            "SELECT id, data FROM accounts WHERE country=? AND price_stars=? AND price_ton=? AND sold=0 LIMIT 1",
+            (country, price_stars, price_ton)
         )
         row = await cur.fetchone()
         if not row:
@@ -121,11 +135,49 @@ async def buy_account(country: str, price: int, user_id: int, method: str):
         acc_id, data = row
         await db.execute("UPDATE accounts SET sold=1 WHERE id=?", (acc_id,))
         await db.execute(
-            "INSERT INTO orders (user_id, country, price, data, method, status, created_at) VALUES (?, ?, ?, ?, ?, 'paid', ?)",
-            (user_id, country, price, data, method, datetime.now().strftime("%d.%m.%Y %H:%M"))
+            "INSERT INTO orders (user_id, country, price_stars, price_ton, data, method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, country, price_stars, price_ton, data, method, datetime.now().strftime("%d.%m.%Y %H:%M"))
         )
         await db.commit()
         return data
+
+
+async def create_crypto_invoice(amount: float, description: str):
+    headers = {"Crypto-Pay-API-Token": CRYPTO_PAY_TOKEN}
+    payload = {
+        "currency_type": "crypto",
+        "asset": "TON",
+        "amount": fmt_ton(amount),
+        "description": description,
+        "expires_in": 3600,
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{CRYPTO_PAY_API}/createInvoice", json=payload, headers=headers) as resp:
+                data = await resp.json()
+                if data.get("ok"):
+                    res = data["result"]
+                    return str(res["invoice_id"]), res["pay_url"]
+                logging.error(f"CryptoPay createInvoice error: {data}")
+                return None, None
+    except Exception as e:
+        logging.error(f"CryptoPay exception: {e}")
+        return None, None
+
+
+async def check_crypto_invoice(invoice_id: str) -> bool:
+    headers = {"Crypto-Pay-API-Token": CRYPTO_PAY_TOKEN}
+    params = {"invoice_ids": str(invoice_id)}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{CRYPTO_PAY_API}/getInvoices", params=params, headers=headers) as resp:
+                data = await resp.json()
+                if data.get("ok") and data["result"].get("items"):
+                    return data["result"]["items"][0].get("status") == "paid"
+                return False
+    except Exception as e:
+        logging.error(f"CryptoPay check exception: {e}")
+        return False
 
 
 def main_menu():
@@ -171,17 +223,18 @@ async def catalog(call: CallbackQuery):
         await call.message.edit_text("😔 Нет аккаунтов в наличии.", reply_markup=back_kb())
         return
 
-    min_price = items[0][2]
+    first = items[0]
+    min_stars, min_ton = first[2], first[3]
     kb = [[InlineKeyboardButton(
-        text=f"🔥 Самые дешёвые (любая страна) · {min_price}₽",
-        callback_data=f"item:ANY:{min_price}"
+        text=f"🔥 Самые дешёвые · {min_stars}⭐ / {fmt_ton(min_ton)} TON",
+        callback_data=f"item:ANY:{min_stars}:{min_ton}"
     )]]
 
     row = []
-    for country, flag, price, cnt in items:
+    for country, flag, p_stars, p_ton, cnt in items:
         row.append(InlineKeyboardButton(
-            text=f"{flag} {country} · {price}₽",
-            callback_data=f"item:{country}:{price}"
+            text=f"{flag} {country} · {p_stars}⭐ / {fmt_ton(p_ton)} TON",
+            callback_data=f"item:{country}:{p_stars}:{p_ton}"
         ))
         if len(row) == 2:
             kb.append(row)
@@ -202,21 +255,24 @@ async def catalog(call: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("item:"))
 async def item_cb(call: CallbackQuery):
-    _, country, price = call.data.split(":")
-    price = int(price)
+    _, country, p_stars, p_ton = call.data.split(":")
+    p_stars = int(p_stars)
+    p_ton = float(p_ton)
 
     if country == "ANY":
         items = await get_catalog(call.from_user.id)
         if items:
-            country = items[0][0]
+            country, p_stars, p_ton = items[0][0], items[0][2], items[0][3]
 
     kb = [
-        [InlineKeyboardButton(text=f"⭐ Оплатить Stars ({price} ⭐)", callback_data=f"pay_stars:{country}:{price}")],
-        [InlineKeyboardButton(text="💎 Оплатить TON", callback_data=f"pay_ton:{country}:{price}")],
+        [InlineKeyboardButton(text=f"⭐ Оплатить Stars ({p_stars} ⭐)", callback_data=f"pay_stars:{country}:{p_stars}:{p_ton}")],
+        [InlineKeyboardButton(text=f"💎 Оплатить TON ({fmt_ton(p_ton)} TON)", callback_data=f"pay_ton:{country}:{p_stars}:{p_ton}")],
         [InlineKeyboardButton(text="◀️ Назад", callback_data="catalog")],
     ]
     await call.message.edit_text(
-        f"Товар: <b>{country}</b>\nЦена: <b>{price}₽</b>\n\nВыбери способ оплаты:",
+        f"Товар: <b>{country}</b>\n"
+        f"Цена: <b>{p_stars} ⭐</b> или <b>{fmt_ton(p_ton)} TON</b>\n\n"
+        f"Выбери способ оплаты:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
         parse_mode="HTML"
     )
@@ -225,36 +281,54 @@ async def item_cb(call: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("pay_stars:"))
 async def pay_stars(call: CallbackQuery):
-    _, country, price = call.data.split(":")
-    price = int(price)
+    _, country, p_stars, p_ton = call.data.split(":")
+    p_stars = int(p_stars)
     await bot.send_invoice(
         chat_id=call.from_user.id,
         title=f"Аккаунт ТГ — {country}",
         description=f"Выдача аккаунта: {country}",
-        payload=f"stars:{country}:{price}",
+        payload=f"stars:{country}:{p_stars}:{p_ton}",
         provider_token="",
         currency="XTR",
-        prices=[LabeledPrice(label=f"Аккаунт {country}", amount=price)],
+        prices=[LabeledPrice(label=f"Аккаунт {country}", amount=p_stars)],
     )
     await call.answer()
 
 
 @dp.callback_query(F.data.startswith("pay_ton:"))
 async def pay_ton(call: CallbackQuery):
-    _, country, price = call.data.split(":")
-    price = int(price)
-    ton_amount = round(price / TON_RUB_RATE, 4)
+    _, country, p_stars, p_ton = call.data.split(":")
+    p_stars = int(p_stars)
+    p_ton = float(p_ton)
+
+    if not CRYPTO_PAY_TOKEN:
+        await call.message.edit_text("⚠️ Оплата TON временно не настроена.", reply_markup=back_kb())
+        return
+
+    await call.message.edit_text("⏳ Создаю счёт для оплаты TON...")
+    invoice_id, pay_url = await create_crypto_invoice(p_ton, f"Аккаунт ТГ — {country}")
+
+    if not invoice_id or not pay_url:
+        await call.message.edit_text("❌ Не удалось создать счёт. Попробуй позже.", reply_markup=back_kb())
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO pending_ton (invoice_id, user_id, country, price_stars, price_ton) VALUES (?, ?, ?, ?, ?)",
+            (invoice_id, call.from_user.id, country, p_stars, p_ton)
+        )
+        await db.commit()
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Я оплатил TON", callback_data=f"ton_check:{country}:{price}")],
-        [InlineKeyboardButton(text="◀️ Назад", callback_data=f"item:{country}:{price}")],
+        [InlineKeyboardButton(text="💎 Перейти к оплате", url=pay_url)],
+        [InlineKeyboardButton(text="✅ Я оплатил (проверить)", callback_data=f"ton_check:{invoice_id}")],
+        [InlineKeyboardButton(text="◀️ Назад", callback_data=f"item:{country}:{p_stars}:{p_ton}")],
     ])
     await call.message.edit_text(
         f"💎 Оплата TON за <b>{country}</b>\n\n"
-        f"Сумма к оплате: <b>{ton_amount} TON</b> (≈ {price}₽)\n"
-        f"Кошелёк: <code>{TON_WALLET}</code>\n"
-        f"Комментарий: <code>{call.from_user.id}</code>\n\n"
-        f"После перевода нажми «Я оплатил».",
+        f"Сумма: <b>{fmt_ton(p_ton)} TON</b>\n\n"
+        f"1. Нажми «Перейти к оплате» и оплати счёт.\n"
+        f"2. Вернись и нажми «Я оплатил (проверить)».",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -263,19 +337,45 @@ async def pay_ton(call: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("ton_check:"))
 async def ton_check(call: CallbackQuery):
-    _, country, price = call.data.split(":")
-    price = int(price)
-    if ADMIN_ID:
-        await bot.send_message(
-            ADMIN_ID,
-            f"💎 Заявка TON:\nЮзер: @{call.from_user.username or call.from_user.id} ({call.from_user.id})\n"
-            f"Товар: {country}\nЦена: {price}₽"
+    invoice_id = call.data.split(":")[1]
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT user_id, country, price_stars, price_ton FROM pending_ton WHERE invoice_id=?",
+            (invoice_id,)
         )
-    await call.message.edit_text(
-        "✅ Заявка отправлена админу. После проверки аккаунт придёт сюда.",
-        reply_markup=back_kb()
-    )
-    await call.answer()
+        row = await cur.fetchone()
+
+    if not row:
+        await call.answer("Счёт уже обработан или не найден.", show_alert=True)
+        return
+
+    user_id, country, p_stars, p_ton = row
+    if user_id != call.from_user.id:
+        await call.answer("Это чужой счёт.", show_alert=True)
+        return
+
+    await call.answer("Проверяю оплату...", show_alert=False)
+    paid = await check_crypto_invoice(invoice_id)
+
+    if not paid:
+        await call.answer("⏳ Оплата ещё не поступила. Подожди 10–20 секунд и нажми снова.", show_alert=True)
+        return
+
+    data = await buy_account(country, p_stars, p_ton, user_id, "TON")
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM pending_ton WHERE invoice_id=?", (invoice_id,))
+        await db.commit()
+
+    if data:
+        await call.message.edit_text(
+            f"✅ Оплата TON прошла! Твой аккаунт (<b>{country}</b>):\n\n<code>{data}</code>",
+            parse_mode="HTML"
+        )
+        if ADMIN_ID:
+            await bot.send_message(ADMIN_ID, f"💎 Продажа TON: {country} за {fmt_ton(p_ton)} TON")
+    else:
+        await call.message.edit_text("⚠️ Аккаунт закончился, напиши в поддержку.")
 
 
 @dp.pre_checkout_query()
@@ -285,16 +385,17 @@ async def pre_checkout(query: PreCheckoutQuery):
 
 @dp.message(F.successful_payment)
 async def successful_payment(message: Message):
-    _, country, price = message.successful_payment.invoice_payload.split(":")
-    price = int(price)
-    data = await buy_account(country, price, message.from_user.id, "Stars")
+    _, country, p_stars, p_ton = message.successful_payment.invoice_payload.split(":")
+    p_stars = int(p_stars)
+    p_ton = float(p_ton)
+    data = await buy_account(country, p_stars, p_ton, message.from_user.id, "Stars")
     if data:
         await message.answer(
             f"✅ Оплата Stars прошла! Твой аккаунт (<b>{country}</b>):\n\n<code>{data}</code>",
             parse_mode="HTML"
         )
         if ADMIN_ID:
-            await bot.send_message(ADMIN_ID, f"⭐ Продажа: {country} за {price}⭐")
+            await bot.send_message(ADMIN_ID, f"⭐ Продажа Stars: {country} за {p_stars}⭐")
     else:
         await message.answer("⚠️ Аккаунт закончился, напиши в поддержку.")
 
@@ -303,7 +404,7 @@ async def successful_payment(message: Message):
 async def my_orders(call: CallbackQuery):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT country, price, data, method, created_at FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",
+            "SELECT country, price_stars, price_ton, data, method, created_at FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",
             (call.from_user.id,)
         )
         rows = await cur.fetchall()
@@ -311,8 +412,9 @@ async def my_orders(call: CallbackQuery):
         await call.message.edit_text("📦 Заказов пока нет.", reply_markup=back_kb())
         return
     text = "📦 <b>Твои заказы:</b>\n\n"
-    for country, price, data, method, dt in rows:
-        text += f"• {country} — {price}₽ ({method}) {dt}\n<code>{data}</code>\n\n"
+    for country, p_stars, p_ton, data, method, dt in rows:
+        price_str = f"{p_stars}⭐" if method == "Stars" else f"{fmt_ton(p_ton)} TON"
+        text += f"• {country} — {price_str} ({method}) {dt}\n<code>{data}</code>\n\n"
     await call.message.edit_text(text, reply_markup=back_kb(), parse_mode="HTML")
     await call.answer()
 
@@ -320,14 +422,13 @@ async def my_orders(call: CallbackQuery):
 @dp.callback_query(F.data == "profile")
 async def profile(call: CallbackQuery):
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT COUNT(*), COALESCE(SUM(price),0) FROM orders WHERE user_id=?", (call.from_user.id,))
-        cnt, total = await cur.fetchone()
+        cur = await db.execute("SELECT COUNT(*) FROM orders WHERE user_id=?", (call.from_user.id,))
+        cnt = (await cur.fetchone())[0]
     await call.message.edit_text(
         f"👤 <b>Профиль</b>\n\n"
         f"ID: <code>{call.from_user.id}</code>\n"
         f"Юзер: @{call.from_user.username or 'нет'}\n"
-        f"Заказов: <b>{cnt}</b>\n"
-        f"Потрачено: <b>{total}₽</b>",
+        f"Заказов: <b>{cnt}</b>",
         reply_markup=back_kb(),
         parse_mode="HTML"
     )
@@ -336,14 +437,14 @@ async def profile(call: CallbackQuery):
 
 @dp.callback_query(F.data == "filters")
 async def filters_cb(call: CallbackQuery):
-    lang, only_avail, max_price = await get_user(call.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Цена до 100₽", callback_data="set_max:100")],
+        [InlineKeyboardButton(text="До 50 ⭐", callback_data="set_max:50")],
+        [InlineKeyboardButton(text="До 100 ⭐", callback_data="set_max:100")],
         [InlineKeyboardButton(text="Сбросить фильтры", callback_data="set_max:0")],
         [InlineKeyboardButton(text="◀️ Назад", callback_data="catalog")],
     ])
     await call.message.edit_text(
-        "🔧 <b>Фильтры</b>\n\nВыбери ограничение цены:",
+        "🔧 <b>Фильтры</b>\n\nВыбери ограничение цены в Stars:",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -353,8 +454,8 @@ async def filters_cb(call: CallbackQuery):
 @dp.callback_query(F.data.startswith("set_max:"))
 async def set_max(call: CallbackQuery):
     val = int(call.data.split(":")[1])
-    await update_user(call.from_user.id, max_price=val)
-    await call.answer(f"Фильтр: {'до ' + str(val) + '₽' if val else 'сброшен'}", show_alert=True)
+    await update_user(call.from_user.id, max_stars=val)
+    await call.answer(f"Фильтр: {'до ' + str(val) + '⭐' if val else 'сброшен'}", show_alert=True)
     await catalog(call)
 
 
@@ -380,17 +481,71 @@ async def set_lang(call: CallbackQuery):
 @dp.message(F.from_user.id == ADMIN_ID, Command("add"))
 async def admin_add(message: Message):
     try:
-        parts = message.text.split(maxsplit=3)
+        parts = message.text.split(maxsplit=4)
         if len(parts) < 4:
             raise ValueError("мало аргументов")
-        _, country, price, data = parts
-        await add_account(country, int(price), data)
-        await message.answer(f"✅ Добавлено: {FLAGS.get(country,'🏳️')} {country} за {price}₽")
+        if len(parts) == 5:
+            _, country, stars_s, ton_s, data = parts
+            p_stars = int(stars_s)
+            p_ton = float(ton_s.replace(",", "."))
+        else:
+            _, country, stars_s, data = parts
+            p_stars = int(stars_s)
+            p_ton = round(p_stars * 0.05, 2)
+        await add_account(country, p_stars, p_ton, data)
+        await message.answer(
+            f"✅ Добавлено: {FLAGS.get(country, '🏳️')} {country} — {p_stars}⭐ / {fmt_ton(p_ton)} TON"
+        )
     except Exception as e:
         await message.answer(
-            f"❌ Ошибка: {e}\nФормат: <code>/add США 45 логин:пароль</code>",
+            f"❌ Ошибка: {e}\nФормат: <code>/add США 45 2.5 логин:пароль</code>",
             parse_mode="HTML"
         )
+
+
+@dp.message(F.from_user.id == ADMIN_ID, Command("setprice"))
+async def admin_setprice(message: Message):
+    try:
+        _, country, stars_s, ton_s = message.text.split()
+        p_stars = int(stars_s)
+        p_ton = float(ton_s.replace(",", "."))
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE accounts SET price_stars=?, price_ton=? WHERE country=? AND sold=0",
+                (p_stars, p_ton, country.strip())
+            )
+            await db.commit()
+        await message.answer(f"✅ Цены для {country} обновлены: {p_stars}⭐ / {fmt_ton(p_ton)} TON")
+    except Exception as e:
+        await message.answer(f"❌ Ошибка: {e}\nФормат: /setprice США 50 2.8")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, Command("delcountry"))
+async def admin_delcountry(message: Message):
+    try:
+        _, country = message.text.split(maxsplit=1)
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("DELETE FROM accounts WHERE country=? AND sold=0", (country.strip(),))
+            await db.commit()
+        await message.answer(f"🗑 Аккаунты {country} удалены из наличия.")
+    except Exception as e:
+        await message.answer(f"❌ Ошибка: {e}\nФормат: /delcountry США")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, Command("list"))
+async def admin_list(message: Message):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT country, price_stars, price_ton, COUNT(*) FROM accounts WHERE sold=0 GROUP BY country, price_stars, price_ton ORDER BY country"
+        )
+        rows = await cur.fetchall()
+    if not rows:
+        await message.answer("📦 Склад пуст.")
+        return
+    text = "📦 <b>Наличие на складе:</b>\n\n"
+    for c, ps, pt, cnt in rows:
+        text += f"{FLAGS.get(c, '🏳️')} {c} — {ps}⭐ / {fmt_ton(pt)} TON (шт: {cnt})\n"
+    await message.answer(text, parse_mode="HTML")
 
 
 @dp.message(F.from_user.id == ADMIN_ID, Command("stats"))
@@ -406,7 +561,6 @@ async def admin_stats(message: Message):
 async def web_server():
     async def health(request):
         return web.Response(text="Bot is running")
-
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
