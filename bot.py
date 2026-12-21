@@ -15,15 +15,13 @@ from aiogram.types import (
     LabeledPrice, PreCheckoutQuery,
 )
 
-# ================== НАСТРОЙКИ ==================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
 CRYPTO_PAY_API = "https://pay.crypt.bot/api"
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()  # если задать Postgres (Supabase/Neon) — база станет вечной
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = "shop.db"
 
-# 1$ ≈ 44⭐ (как было у тебя на скрине: 0.5$ ≈ 22⭐)
 STARS_PER_USD = float(os.getenv("STARS_PER_USD", "44"))
 FALLBACK_TON_USD = float(os.getenv("FALLBACK_TON_USD", "0.73"))
 
@@ -40,7 +38,6 @@ FLAGS = {
     "Тест": "🧪",
 }
 
-# ================== КЭШ КУРСА TON ==================
 _ton_cache = {"rate": FALLBACK_TON_USD, "ts": 0.0}
 
 
@@ -59,11 +56,21 @@ def calc_stars(price_usd: float) -> int:
     return max(1, int(round(price_usd * STARS_PER_USD)))
 
 
+def parse_account_data(data: str) -> dict:
+    """Разбирает data: phone|password|session (новый формат) или просто строка (старый)."""
+    parts = [p.strip() for p in data.split("|")]
+    result = {"raw": data, "phone": "", "password": "", "session": ""}
+    if len(parts) >= 2 and (parts[0].startswith("+") or parts[0][:1].isdigit()):
+        result["phone"] = parts[0]
+        result["password"] = parts[1] if len(parts) > 1 else ""
+        result["session"] = parts[2] if len(parts) > 2 else ""
+    return result
+
+
 async def get_ton_usd_rate(force: bool = False) -> float:
     now = time.time()
     if not force and (now - _ton_cache["ts"] < 300) and _ton_cache["rate"] > 0:
         return _ton_cache["rate"]
-
     timeout = aiohttp.ClientTimeout(total=4)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
@@ -77,7 +84,6 @@ async def get_ton_usd_rate(force: bool = False) -> float:
                         return _ton_cache["rate"]
         except Exception as e:
             logging.warning(f"tonapi error: {e}")
-
         try:
             async with session.get("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd") as resp:
                 if resp.status == 200:
@@ -89,11 +95,10 @@ async def get_ton_usd_rate(force: bool = False) -> float:
                         return _ton_cache["rate"]
         except Exception as e:
             logging.warning(f"coingecko error: {e}")
-
     return _ton_cache["rate"]
 
 
-# ================== БАЗА ДАННЫХ (SQLite / Postgres) ==================
+# ================== БАЗА (SQLite / Postgres) ==================
 class DBWrapper:
     def __init__(self):
         self.use_pg = bool(DATABASE_URL)
@@ -119,7 +124,6 @@ class DBWrapper:
                 dsn = dsn.replace("?sslmode=require", "").replace("&sslmode=require", "")
                 ssl_arg = "require"
             self.pool = await asyncpg.create_pool(dsn=dsn, ssl=ssl_arg, min_size=1, max_size=5)
-
         await self.execute("""
             CREATE TABLE IF NOT EXISTS accounts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -193,7 +197,6 @@ class DBWrapper:
 db = DBWrapper()
 
 
-# ================== ОПЕРАЦИИ С БАЗОЙ ==================
 async def get_max_usd(user_id: int) -> float:
     row = await db.fetchone("SELECT max_usd FROM users WHERE user_id=?", (user_id,))
     return float(row[0]) if row and row[0] else 0.0
@@ -240,13 +243,11 @@ async def buy_account(country: str, price_usd: float, price_ton: float, price_st
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (user_id, country, price_usd, price_ton, price_stars, data, method, datetime.now().strftime("%d.%m.%Y %H:%M"))
     )
-    # получаем id последнего заказа для кнопки копирования
     last = await db.fetchone("SELECT id FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 1", (user_id,))
     order_id = last[0] if last else 0
     return data, order_id
 
 
-# ================== CRYPTO PAY (TON) ==================
 async def create_crypto_invoice(amount_ton: float, description: str):
     if not CRYPTO_PAY_TOKEN:
         return None, None
@@ -291,7 +292,6 @@ async def check_crypto_invoice(invoice_id: str) -> bool:
         return False
 
 
-# ================== КЛАВИАТУРЫ ==================
 def reply_menu(user_id: int):
     kb = [
         [KeyboardButton(text="🛒 Каталог"), KeyboardButton(text="📦 Мои заказы")],
@@ -308,13 +308,43 @@ def back_inline():
     ])
 
 
-def copy_button(order_id: int):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 Скопировать код", callback_data=f"copy:{order_id}")]
-    ])
+def build_after_payment_message(country: str, data: str, order_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    parsed = parse_account_data(data)
+    lines = [f"✅ <b>Оплата прошла!</b>\n", f"🌍 Страна: <b>{country}</b>"]
+    is_structured = bool(parsed["phone"] or parsed["session"] or parsed["password"])
+    if is_structured:
+        if parsed["phone"]:
+            lines.append(f"📱 Номер: <code>{parsed['phone']}</code>")
+        if parsed["password"]:
+            lines.append(f"🔐 2FA-пароль: <code>{parsed['password']}</code>")
+        if parsed["session"]:
+            lines.append(f"🍪 Session:\n<code>{parsed['session']}</code>")
+    else:
+        lines.append(f"🔑 Данные аккаунта:\n<code>{data}</code>")
+
+    kb = []
+    if is_structured and parsed["phone"] and not parsed["session"]:
+        lines.append(
+            "\n📝 <b>Как войти:</b>\n"
+            "1. Открой Telegram → введи номер\n"
+            "2. Введи 2FA-пароль (если был)\n"
+            "3. Нажми «Запросить код» — он придёт админу\n"
+            "4. Нажми кнопку ниже — админ пришлёт код сюда"
+        )
+        kb.append([InlineKeyboardButton(text="📲 Запросить код у админа", callback_data=f"reqcode:{order_id}")])
+        kb.append([InlineKeyboardButton(text="📋 Скопировать номер", callback_data=f"copyphone:{order_id}")])
+    elif is_structured and parsed["session"]:
+        lines.append(
+            "\n📝 <b>Как войти:</b>\n"
+            "Импортируй session-строку в Telethon / Pyrogram / Telegram Desktop клиент и заходи без кода."
+        )
+        kb.append([InlineKeyboardButton(text="📋 Скопировать session", callback_data=f"copysession:{order_id}")])
+    else:
+        kb.append([InlineKeyboardButton(text="📋 Скопировать код", callback_data=f"copy:{order_id}")])
+
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb)
 
 
-# ================== СТАРТ / МЕНЮ ==================
 @dp.message(Command("start"))
 async def start(message: Message):
     await message.answer(
@@ -334,7 +364,6 @@ async def menu_cb(call: CallbackQuery):
     await call.answer()
 
 
-# ================== КАТАЛОГ ==================
 async def send_catalog(target, user_id: int, edit=False):
     items = await get_catalog(user_id)
     ton_rate = await get_ton_usd_rate()
@@ -345,17 +374,14 @@ async def send_catalog(target, user_id: int, edit=False):
         else:
             await target.answer(text, reply_markup=reply_menu(user_id))
         return
-
     first = items[0]
     first_usd = float(first[2])
     first_ton = calc_ton(first_usd, ton_rate)
     first_stars = calc_stars(first_usd)
-
     kb = [[InlineKeyboardButton(
         text=f"🔥 Самые дешёвые · {fmt_num(first_usd, 2)}$ / {first_stars}⭐ / {fmt_num(first_ton)} TON",
         callback_data=f"item:ANY:{first_usd}"
     )]]
-
     row = []
     for country, flag, p_usd, cnt in items:
         p_usd = float(p_usd)
@@ -368,10 +394,8 @@ async def send_catalog(target, user_id: int, edit=False):
             row = []
     if row:
         kb.append(row)
-
     kb.append([InlineKeyboardButton(text="🔧 Фильтры", callback_data="filters")])
     kb.append([InlineKeyboardButton(text="◀️ Назад", callback_data="menu")])
-
     text = (
         "🛒 <b>Выбери страну:</b>\n"
         f"<i>Курс: 1 TON ≈ {fmt_num(ton_rate, 4)}$ · 1$ ≈ {int(STARS_PER_USD)}⭐</i>"
@@ -393,12 +417,10 @@ async def catalog_cb(call: CallbackQuery):
     await call.answer()
 
 
-# ================== КАРТОЧКА ТОВАРА ==================
 @dp.callback_query(F.data.startswith("item:"))
 async def item_cb(call: CallbackQuery):
     _, country, usd_s = call.data.split(":")
     price_usd = float(usd_s)
-
     items = await get_catalog(call.from_user.id)
     stock = 1
     if country == "ANY":
@@ -413,11 +435,9 @@ async def item_cb(call: CallbackQuery):
             if c == country and abs(float(p) - price_usd) < 1e-6:
                 stock = cnt
                 break
-
     ton_rate = await get_ton_usd_rate()
     price_ton = calc_ton(price_usd, ton_rate)
     price_stars = calc_stars(price_usd)
-
     kb = [
         [InlineKeyboardButton(text="⭐ Оплатить Stars", callback_data=f"pay_stars:{country}:{price_usd}")],
         [InlineKeyboardButton(text="💎 Оплатить TON", callback_data=f"pay_ton:{country}:{price_usd}")],
@@ -436,7 +456,6 @@ async def item_cb(call: CallbackQuery):
     await call.answer()
 
 
-# ================== ОПЛАТА STARS ==================
 @dp.callback_query(F.data.startswith("pay_stars:"))
 async def pay_stars(call: CallbackQuery):
     _, country, usd_s = call.data.split(":")
@@ -444,7 +463,6 @@ async def pay_stars(call: CallbackQuery):
     ton_rate = await get_ton_usd_rate()
     price_ton = calc_ton(price_usd, ton_rate)
     price_stars = calc_stars(price_usd)
-
     await bot.send_invoice(
         chat_id=call.from_user.id,
         title=f"Аккаунт {country}",
@@ -469,23 +487,25 @@ async def successful_payment(message: Message):
     price_usd = float(usd_s)
     price_ton = float(ton_s)
     price_stars = int(stars_s)
-
     data, order_id = await buy_account(country, price_usd, price_ton, price_stars, message.from_user.id, "Stars")
     if data:
-        await message.answer(
-            f"✅ <b>Оплата прошла!</b>\n\n"
-            f"🌍 Страна: <b>{country}</b>\n"
-            f"🔑 Данные аккаунта:\n<code>{data}</code>",
-            reply_markup=copy_button(order_id),
-            parse_mode="HTML"
-        )
+        text, kb = build_after_payment_message(country, data, order_id)
+        await message.answer(text, reply_markup=kb, parse_mode="HTML")
         if ADMIN_ID:
-            await bot.send_message(ADMIN_ID, f"⭐ Продажа Stars: {country} за {price_stars}⭐ ({fmt_num(price_usd, 2)}$)")
+            parsed = parse_account_data(data)
+            await bot.send_message(
+                ADMIN_ID,
+                f"⭐ <b>Продажа Stars!</b>\n"
+                f"🧾 Заказ #{order_id}\n"
+                f"🌍 {country} — {price_stars}⭐ ({fmt_num(price_usd, 2)}$)\n"
+                f"👤 Покупатель: @{message.from_user.username or 'нет'} ({message.from_user.id})\n"
+                f"📱 Номер: <code>{parsed.get('phone') or '—'}</code>",
+                parse_mode="HTML"
+            )
     else:
         await message.answer("⚠️ Аккаунт закончился, напиши в поддержку.")
 
 
-# ================== ОПЛАТА TON ==================
 @dp.callback_query(F.data.startswith("pay_ton:"))
 async def pay_ton(call: CallbackQuery):
     _, country, usd_s = call.data.split(":")
@@ -493,14 +513,11 @@ async def pay_ton(call: CallbackQuery):
     ton_rate = await get_ton_usd_rate()
     price_ton = calc_ton(price_usd, ton_rate)
     price_stars = calc_stars(price_usd)
-
     if not CRYPTO_PAY_TOKEN:
         await call.answer("⚠️ Оплата TON не настроена (нет токена)", show_alert=True)
         return
-
     await call.message.edit_text("⏳ Создаю счёт для оплаты TON...")
     invoice_id, pay_url = await create_crypto_invoice(price_ton, f"Аккаунт {country} ({fmt_num(price_usd, 2)}$)")
-
     if not invoice_id or not pay_url:
         await call.message.edit_text(
             "❌ Не удалось создать счёт. Попробуй позже или оплати звёздами.",
@@ -509,7 +526,6 @@ async def pay_ton(call: CallbackQuery):
             ])
         )
         return
-
     existing = await db.fetchone("SELECT invoice_id FROM pending_ton WHERE invoice_id=?", (invoice_id,))
     if existing:
         await db.execute(
@@ -521,7 +537,6 @@ async def pay_ton(call: CallbackQuery):
             "INSERT INTO pending_ton (invoice_id, user_id, country, price_usd, price_ton, price_stars) VALUES (?, ?, ?, ?, ?, ?)",
             (invoice_id, call.from_user.id, country, price_usd, price_ton, price_stars)
         )
-
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"💎 Оплатить {fmt_num(price_ton, 4)} TON", url=pay_url)],
         [InlineKeyboardButton(text="🔄 Проверить оплату", callback_data=f"ton_check:{invoice_id}")],
@@ -550,44 +565,86 @@ async def ton_check(call: CallbackQuery):
     if not row:
         await call.answer("Счёт уже обработан или не найден.", show_alert=True)
         return
-
     user_id, country, price_usd, price_ton, price_stars = row
     if user_id != call.from_user.id:
         await call.answer("Это чужой счёт.", show_alert=True)
         return
-
     await call.answer("Проверяю оплату...")
     paid = await check_crypto_invoice(invoice_id)
     if not paid:
         await call.answer("⏳ Оплата ещё не поступила. Подожди 10–20 сек и нажми снова.", show_alert=True)
         return
-
     data, order_id = await buy_account(country, float(price_usd), float(price_ton), int(price_stars), user_id, "TON")
     await db.execute("DELETE FROM pending_ton WHERE invoice_id=?", (invoice_id,))
-
     if data:
+        text, kb = build_after_payment_message(country, data, order_id)
         try:
-            await call.message.edit_text(
-                f"✅ <b>Оплата TON прошла!</b>\n\n"
-                f"🌍 Страна: <b>{country}</b>\n"
-                f"🔑 Данные аккаунта:\n<code>{data}</code>",
-                reply_markup=copy_button(order_id),
-                parse_mode="HTML"
-            )
+            await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
         except Exception:
+            await bot.send_message(user_id, text, reply_markup=kb, parse_mode="HTML")
+        if ADMIN_ID:
+            parsed = parse_account_data(data)
             await bot.send_message(
-                user_id,
-                f"✅ <b>Оплата TON прошла!</b>\n\n🌍 Страна: <b>{country}</b>\n🔑 Данные аккаунта:\n<code>{data}</code>",
-                reply_markup=copy_button(order_id),
+                ADMIN_ID,
+                f"💎 <b>Продажа TON!</b>\n"
+                f"🧾 Заказ #{order_id}\n"
+                f"🌍 {country} — {fmt_num(float(price_ton), 4)} TON ({fmt_num(float(price_usd), 2)}$)\n"
+                f"👤 Покупатель: @{call.from_user.username or 'нет'} ({call.from_user.id})\n"
+                f"📱 Номер: <code>{parsed.get('phone') or '—'}</code>",
                 parse_mode="HTML"
             )
-        if ADMIN_ID:
-            await bot.send_message(ADMIN_ID, f"💎 Продажа TON: {country} за {fmt_num(float(price_ton), 4)} TON ({fmt_num(float(price_usd), 2)}$)")
     else:
         await call.message.edit_text("⚠️ Аккаунт закончился, напиши в поддержку.")
 
 
-# ================== КНОПКА «СКОПИРОВАТЬ КОД» ==================
+# ================== КНОПКИ «ЗАПРОСИТЬ КОД» И «СКОПИРОВАТЬ» ==================
+@dp.callback_query(F.data.startswith("reqcode:"))
+async def reqcode_cb(call: CallbackQuery):
+    order_id = int(call.data.split(":")[1])
+    row = await db.fetchone("SELECT country, data, user_id FROM orders WHERE id=? AND user_id=?", (order_id, call.from_user.id))
+    if not row:
+        await call.answer("Заказ не найден.", show_alert=True)
+        return
+    country, data, user_id = row
+    parsed = parse_account_data(data)
+    if ADMIN_ID:
+        await bot.send_message(
+            ADMIN_ID,
+            f"📲 <b>Запрос кода!</b>\n\n"
+            f"🧾 Заказ #{order_id}\n"
+            f"👤 Покупатель: @{call.from_user.username or 'нет'} ({user_id})\n"
+            f"🌍 {country}\n"
+            f"📱 Номер: <code>{parsed.get('phone') or 'нет'}</code>\n\n"
+            f"Отправь код командой:\n<code>/sendcode {order_id} КОД</code>",
+            parse_mode="HTML"
+        )
+    await call.answer("✅ Запрос отправлен админу. Он пришлёт код сюда.", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("copyphone:"))
+async def copyphone_cb(call: CallbackQuery):
+    order_id = int(call.data.split(":")[1])
+    row = await db.fetchone("SELECT data FROM orders WHERE id=? AND user_id=?", (order_id, call.from_user.id))
+    if not row:
+        await call.answer("Заказ не найден.", show_alert=True)
+        return
+    parsed = parse_account_data(row[0])
+    await call.message.answer(f"📱 <code>{parsed.get('phone') or '—'}</code>", parse_mode="HTML")
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("copysession:"))
+async def copysession_cb(call: CallbackQuery):
+    order_id = int(call.data.split(":")[1])
+    row = await db.fetchone("SELECT data FROM orders WHERE id=? AND user_id=?", (order_id, call.from_user.id))
+    if not row:
+        await call.answer("Заказ не найден.", show_alert=True)
+        return
+    parsed = parse_account_data(row[0])
+    await call.message.answer(f"🍪 <code>{parsed.get('session') or '—'}</code>", parse_mode="HTML")
+    await call.answer()
+
+
 @dp.callback_query(F.data.startswith("copy:"))
 async def copy_cb(call: CallbackQuery):
     order_id = int(call.data.split(":")[1])
@@ -604,19 +661,18 @@ async def copy_cb(call: CallbackQuery):
     await call.answer("Отправил код отдельным сообщением 👇")
 
 
-# ================== МОИ ЗАКАЗЫ / ПРОФИЛЬ / ФИЛЬТРЫ ==================
 async def show_orders(target, user_id: int, edit=False):
     rows = await db.fetchall(
-        "SELECT country, price_usd, price_ton, price_stars, data, method, created_at FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",
+        "SELECT id, country, price_usd, price_ton, price_stars, method, created_at FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",
         (user_id,)
     )
     if not rows:
         text = "📦 Заказов пока нет."
     else:
         text = "📦 <b>Твои заказы:</b>\n\n"
-        for country, p_usd, p_ton, p_stars, data, method, dt in rows:
+        for oid, country, p_usd, p_ton, p_stars, method, dt in rows:
             price_str = f"{p_stars}⭐" if method == "Stars" else f"{fmt_num(float(p_ton), 4)} TON"
-            text += f"• {country} — {fmt_num(float(p_usd), 2)}$ ({price_str}) {dt}\n<code>{data}</code>\n\n"
+            text += f"#{oid} • {country} — {fmt_num(float(p_usd), 2)}$ ({price_str}) {dt}\n"
     if edit:
         await target.edit_text(text, reply_markup=back_inline(), parse_mode="HTML")
     else:
@@ -683,7 +739,6 @@ async def set_max(call: CallbackQuery):
     await send_catalog(call.message, call.from_user.id, edit=True)
 
 
-# ================== АДМИНКА ==================
 def admin_inline():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📦 Наличие (/list)", callback_data="adm_list"),
@@ -699,12 +754,14 @@ async def admin_menu_msg(message: Message):
         return
     await message.answer(
         "⚙️ <b>Админ-панель</b>\n\n"
-        "Добавить аккаунт (цена в $):\n"
-        "<code>/add Тест 0.5 login:pass:code</code>\n\n"
-        "Изменить цену страны:\n"
-        "<code>/setprice Тест 1.0</code>\n\n"
-        "Удалить страну со склада:\n"
-        "<code>/delcountry Тест</code>",
+        "📥 <b>Добавить аккаунт:</b>\n"
+        "<code>/add США 0.5 +79991112233|пароль2fa|session</code>\n"
+        "<i>session можно оставить пустым, если продаёшь с кодом по SMS</i>\n\n"
+        "Или старый формат:\n"
+        "<code>/add США 0.5 login:pass:code</code>\n\n"
+        "💲 Изменить цену: <code>/setprice США 1.0</code>\n"
+        "🗑 Удалить страну: <code>/delcountry США</code>\n"
+        "📩 Отправить код: <code>/sendcode ID_заказа 12345</code>",
         reply_markup=admin_inline(),
         parse_mode="HTML"
     )
@@ -746,13 +803,18 @@ async def admin_add(message: Message):
         ton_rate = await get_ton_usd_rate()
         p_ton = calc_ton(price_usd, ton_rate)
         p_stars = calc_stars(price_usd)
+        parsed = parse_account_data(data)
+        fmt_hint = ""
+        if parsed["phone"]:
+            fmt_hint = f"\n📱 {parsed['phone']} · 🔐 {'есть' if parsed['password'] else 'нет'} · 🍪 {'есть' if parsed['session'] else 'нет'}"
         await message.answer(
             f"✅ Добавлен аккаунт: {country} за {fmt_num(price_usd, 2)} USDT\n"
-            f"≈ {fmt_num(p_ton, 4)} TON / ≈ {p_stars}⭐"
+            f"≈ {fmt_num(p_ton, 4)} TON / ≈ {p_stars}⭐{fmt_hint}"
         )
     except Exception as e:
         await message.answer(
-            f"❌ Ошибка: {e}\nФормат: <code>/add Тест 0.5 login:pass:code</code>",
+            f"❌ Ошибка: {e}\n"
+            f"Формат: <code>/add США 0.5 +79991112233|пароль2fa|session</code>",
             parse_mode="HTML"
         )
 
@@ -772,7 +834,7 @@ async def admin_setprice(message: Message):
             f"(≈ {fmt_num(calc_ton(price_usd, ton_rate), 4)} TON / ≈ {calc_stars(price_usd)}⭐)"
         )
     except Exception as e:
-        await message.answer(f"❌ Ошибка: {e}\nФормат: /setprice Тест 1.0")
+        await message.answer(f"❌ Ошибка: {e}\nФормат: /setprice США 1.0")
 
 
 @dp.message(F.from_user.id == ADMIN_ID, Command("rate"))
@@ -794,7 +856,7 @@ async def admin_delcountry(message: Message):
         await db.execute("DELETE FROM accounts WHERE country=? AND sold=0", (country.strip(),))
         await message.answer(f"🗑 Аккаунты {country} удалены.")
     except Exception as e:
-        await message.answer(f"❌ Ошибка: {e}\nФормат: /delcountry Тест")
+        await message.answer(f"❌ Ошибка: {e}\nФормат: /delcountry США")
 
 
 @dp.message(F.from_user.id == ADMIN_ID, Command("list"))
@@ -826,36 +888,33 @@ async def admin_stats(message: Message):
     await message.answer(f"📊 В наличии: <b>{avail}</b>\nПродано: <b>{sold}</b>", parse_mode="HTML")
 
 
-@dp.message(F.from_user.id == ADMIN_ID, Command("confirm"))
-async def admin_confirm(message: Message):
-    """Ручное подтверждение: /confirm user_id Страна Цена$"""
+@dp.message(F.from_user.id == ADMIN_ID, Command("sendcode"))
+async def admin_sendcode(message: Message):
     try:
-        _, uid, country, usd_s = message.text.split(maxsplit=3)
-        uid = int(uid)
-        price_usd = float(usd_s.replace(",", "."))
-        ton_rate = await get_ton_usd_rate()
-        price_ton = calc_ton(price_usd, ton_rate)
-        price_stars = calc_stars(price_usd)
-        data, order_id = await buy_account(country, price_usd, price_ton, price_stars, uid, "Manual")
-        if data:
-            await bot.send_message(
-                uid,
-                f"✅ <b>Оплата подтверждена!</b>\n\n🌍 Страна: <b>{country}</b>\n🔑 Данные аккаунта:\n<code>{data}</code>",
-                reply_markup=copy_button(order_id),
-                parse_mode="HTML"
-            )
-            await message.answer(f"✅ Аккаунт выдан пользователю {uid}")
-        else:
-            await message.answer("⚠️ Нет аккаунта в наличии.")
+        parts = message.text.split(maxsplit=2)
+        if len(parts) < 3:
+            raise ValueError("формат: /sendcode ID_заказа КОД")
+        _, order_id_s, code = parts
+        order_id = int(order_id_s)
+        row = await db.fetchone("SELECT user_id, country FROM orders WHERE id=?", (order_id,))
+        if not row:
+            await message.answer("❌ Заказ не найден.")
+            return
+        user_id, country = row
+        await bot.send_message(
+            user_id,
+            f"📩 <b>Код входа для {country}:</b>\n<code>{code}</code>\n\n"
+            f"Введи его в Telegram. Если попросит 2FA — пароль был выше в сообщении.",
+            parse_mode="HTML"
+        )
+        await message.answer(f"✅ Код отправлен пользователю {user_id} (заказ #{order_id})")
     except Exception as e:
-        await message.answer(f"❌ Ошибка: {e}\nФормат: /confirm 123456789 Тест 0.5")
+        await message.answer(f"❌ Ошибка: {e}\nФормат: /sendcode 5 12345")
 
 
-# ================== ВЕБ-СЕРВЕР ДЛЯ RENDER ==================
 async def web_server():
     async def health(request):
         return web.Response(text="Bot is running")
-
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
