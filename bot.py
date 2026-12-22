@@ -12,7 +12,6 @@ from aiogram.types import (
     Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton,
-    ReplyKeyboardRemove,
 )
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
@@ -26,14 +25,12 @@ SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@derrapo")
 DB_PATH = "shop.db"
 
 DELIVERY_SLOTS = ["16:00", "18:00", "21:00"]
-DELIVERY_INFO = "Мозырь, район бассейна"
+PICKUP_PLACE = "бассейн (Мозырь)"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-# Корзина в памяти: {user_id: {product_id: qty}}
 CARTS = {}
-
 MENU_BUTTONS = ["🛒 Купить", "📦 Ассортимент", "🧺 Корзина", "📞 Контакты", "⚙️ Админка"]
 
 
@@ -65,8 +62,8 @@ async def init_db():
                 tg_username TEXT,
                 buyer_username TEXT,
                 name TEXT,
-                phone TEXT,
-                address TEXT,
+                phone TEXT DEFAULT '',
+                address TEXT DEFAULT '',
                 time_slot TEXT,
                 items TEXT,
                 total REAL,
@@ -74,7 +71,6 @@ async def init_db():
                 created_at TEXT
             )
         """)
-        # Мягкая миграция старых таблиц
         for col in ["tg_username TEXT", "buyer_username TEXT"]:
             try:
                 await db.execute(f"ALTER TABLE orders ADD COLUMN {col}")
@@ -91,7 +87,7 @@ async def init_db():
                     ("Mango Ice 3%", 15.0, "жижа", "30мл, сочный манго со льдом", 10),
                     ("Blueberry 5%", 15.0, "жижа", "30мл, черника", 10),
                     ("Tobacco 2%", 14.0, "жижа", "30мл, табачный", 10),
-                    ("Vaporesso XROS 3", 75.0, "под-система", "Компактная под-система, аккумулятор 1000mAh", 5),
+                    ("Vaporesso XROS 3", 75.0, "под-система", "Компактная под-система, 1000mAh", 5),
                     ("Voopoo Argus Pod", 85.0, "под-система", "Под-система с регулировкой мощности", 5),
                     ("Картридж XROS 0.8Ω", 12.0, "расходник", "Сменный картридж", 20),
                     ("Испаритель 1.2Ω", 10.0, "расходник", "Сменный испаритель", 20),
@@ -155,17 +151,15 @@ async def create_order(
     tg_username: str,
     buyer_username: str,
     name: str,
-    phone: str,
-    address: str,
     time_slot: str,
     items: list,
     total: float
 ):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "INSERT INTO orders (user_id, tg_username, buyer_username, name, phone, address, time_slot, items, total, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (user_id, tg_username, buyer_username, name, phone, address, time_slot,
+            "INSERT INTO orders (user_id, tg_username, buyer_username, name, time_slot, items, total, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, tg_username, buyer_username, name, time_slot,
              json.dumps(items, ensure_ascii=False), total, datetime.now().strftime("%d.%m.%Y %H:%M"))
         )
         order_id = cur.lastrowid
@@ -178,10 +172,21 @@ async def create_order(
         return order_id
 
 
+async def get_orders_by_slot_today(slot: str):
+    today = datetime.now().strftime("%d.%m.%Y")
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id, buyer_username, name, items, total FROM orders "
+            "WHERE time_slot=? AND created_at LIKE ? ORDER BY id",
+            (slot, f"{today}%")
+        )
+        return await cur.fetchall()
+
+
 async def get_orders(limit: int = 10):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT id, user_id, tg_username, buyer_username, name, phone, address, time_slot, items, total, status, created_at "
+            "SELECT id, user_id, tg_username, buyer_username, name, time_slot, items, total, status, created_at "
             "FROM orders ORDER BY id DESC LIMIT ?", (limit,)
         )
         return await cur.fetchall()
@@ -228,23 +233,10 @@ def cart_kb():
     ])
 
 
-def phone_kb():
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="📱 Отправить номер", request_contact=True)],
-            [KeyboardButton(text="❌ Отмена")]
-        ],
-        resize_keyboard=True,
-        one_time_keyboard=True
-    )
-
-
 # ================== FSM ==================
 class OrderFSM(StatesGroup):
     name = State()
     username = State()
-    phone = State()
-    address = State()
     time = State()
     confirm = State()
 
@@ -254,6 +246,8 @@ class OrderFSM(StatesGroup):
 async def start(message: Message):
     await message.answer(
         "👋 <b>Магазин жидкостей, под-систем и расходников</b>\n\n"
+        "Самовывоз: <b>Мозырь, район бассейна</b>\n"
+        "Время: <b>16:00 / 18:00 / 21:00</b>\n\n"
         "Выбери действие в меню ниже 👇",
         reply_markup=main_menu(message.from_user.id, message.from_user.username or ""),
         parse_mode="HTML"
@@ -465,17 +459,16 @@ async def process_name(message: Message, state: FSMContext):
     await state.set_state(OrderFSM.username)
 
     hint = ""
+    kb_rows = []
     if message.from_user.username:
         hint = f"\n(Ваш текущий юзер: @{message.from_user.username})"
+        kb_rows.append([KeyboardButton(text=f"@{message.from_user.username}")])
+    kb_rows.append([KeyboardButton(text="❌ Отмена")])
 
     await message.answer(
         f"👤 Введите ваш <b>@username</b> в Telegram:{hint}\n"
         f"Например: <code>@ivan123</code>",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text=f"@{message.from_user.username}" if message.from_user.username else "Без юза"), KeyboardButton(text="❌ Отмена")]],
-            resize_keyboard=True,
-            one_time_keyboard=True
-        ),
+        reply_markup=ReplyKeyboardMarkup(keyboard=kb_rows, resize_keyboard=True, one_time_keyboard=True),
         parse_mode="HTML"
     )
 
@@ -490,71 +483,15 @@ async def process_username(message: Message, state: FSMContext):
         await message.answer("Введите @username или нажмите «❌ Отмена».")
         return
     u = message.text.strip()
-    if u == "Без юза":
-        u = "@нет"
-    elif not u.startswith("@"):
+    if not u.startswith("@"):
         u = "@" + u
     await state.update_data(buyer_username=u)
-    await state.set_state(OrderFSM.phone)
-    await message.answer(
-        "📞 Введите ваш <b>номер телефона</b> (или нажмите кнопку ниже):",
-        reply_markup=phone_kb(),
-        parse_mode="HTML"
-    )
-
-
-@dp.message(OrderFSM.phone, F.contact)
-async def process_phone_contact(message: Message, state: FSMContext):
-    phone = message.contact.phone_number
-    await state.update_data(phone=phone)
-    await state.set_state(OrderFSM.address)
-    await message.answer(
-        f"📍 Введите адрес доставки (Мозырь, район бассейна) или напишите «самовывоз»:",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text="самовывоз")], [KeyboardButton(text="❌ Отмена")]],
-            resize_keyboard=True,
-            one_time_keyboard=True
-        )
-    )
-
-
-@dp.message(OrderFSM.phone)
-async def process_phone_text(message: Message, state: FSMContext):
-    if message.text == "❌ Отмена":
-        await state.clear()
-        await message.answer("Оформление отменено.", reply_markup=main_menu(message.from_user.id, message.from_user.username or ""))
-        return
-    if message.text in MENU_BUTTONS or message.text.startswith("/"):
-        await message.answer("Введите номер телефона или нажмите «📱 Отправить номер».")
-        return
-    await state.update_data(phone=message.text.strip())
-    await state.set_state(OrderFSM.address)
-    await message.answer(
-        "📍 Введите адрес доставки (Мозырь, район бассейна) или напишите «самовывоз»:",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text="самовывоз")], [KeyboardButton(text="❌ Отмена")]],
-            resize_keyboard=True,
-            one_time_keyboard=True
-        )
-    )
-
-
-@dp.message(OrderFSM.address)
-async def process_address(message: Message, state: FSMContext):
-    if message.text == "❌ Отмена":
-        await state.clear()
-        await message.answer("Оформление отменено.", reply_markup=main_menu(message.from_user.id, message.from_user.username or ""))
-        return
-    if message.text in MENU_BUTTONS or message.text.startswith("/"):
-        await message.answer("Введите адрес или «самовывоз».")
-        return
-    await state.update_data(address=message.text.strip())
     await state.set_state(OrderFSM.time)
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🕓 {t}", callback_data=f"time:{t}") for t in DELIVERY_SLOTS]
     ])
     await message.answer(
-        f"🕓 Выберите время доставки ({DELIVERY_INFO}):",
+        f"🕓 Выберите время самовывоза ({PICKUP_PLACE}):",
         reply_markup=kb
     )
 
@@ -577,11 +514,9 @@ async def process_time(call: CallbackQuery, state: FSMContext):
     lines.append(f"\n💰 Итого: <b>{total:.0f} BYN</b>")
     lines.append(f"👤 Имя: {data['name']}")
     lines.append(f"🆔 @username: {data['buyer_username']}")
-    lines.append(f"📞 Телефон: {data['phone']}")
-    lines.append(f"📍 Адрес: {data['address']}")
     lines.append(f"🕓 Время: {slot}")
+    lines.append(f"📍 Место: {PICKUP_PLACE}")
     lines.append(f"\n💵 Оплата при получении")
-    lines.append(f"🚚 Доставка: {DELIVERY_INFO}")
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✅ Подтвердить заказ", callback_data="order_confirm")],
@@ -620,8 +555,6 @@ async def order_confirm(call: CallbackQuery, state: FSMContext):
         call.from_user.username or "",
         data["buyer_username"],
         data["name"],
-        data["phone"],
-        data["address"],
         data["time_slot"],
         items,
         total
@@ -632,30 +565,41 @@ async def order_confirm(call: CallbackQuery, state: FSMContext):
     await call.message.edit_text(
         f"✅ <b>Заказ #{order_id} принят!</b>\n\n"
         f"💰 Сумма: <b>{total:.0f} BYN</b>\n"
-        f"🕓 Время доставки: <b>{data['time_slot']}</b>\n"
-        f"🚚 {DELIVERY_INFO}\n"
+        f"🕓 Время: <b>{data['time_slot']}</b>\n"
+        f"📍 Место: <b>{PICKUP_PLACE}</b>\n"
         f"💵 Оплата при получении\n\n"
-        f"Мы свяжемся с вами по номеру <b>{data['phone']}</b> или в Telegram {data['buyer_username']}.",
+        f"<b>Ожидаем вас на бассейне в {data['time_slot']}</b> 🏊",
         reply_markup=main_menu(call.from_user.id, call.from_user.username or ""),
         parse_mode="HTML"
     )
 
-    if ADMIN_ID or ADMIN_USERNAME:
+    # Уведомление админу: новый заказ + все заказы на это время сегодня
+    if ADMIN_ID:
         items_text = "\n".join(f"• {i['name']} × {i['qty']} = {i['price'] * i['qty']:.0f} BYN" for i in items)
+        slot_orders = await get_orders_by_slot_today(data["time_slot"])
+
+        all_lines = []
+        total_all = 0.0
+        for oid, buyer_u, bname, items_json, tot in slot_orders:
+            its = json.loads(items_json)
+            its_text = ", ".join(f"{x['name']}×{x['qty']}" for x in its)
+            all_lines.append(f"#{oid} {buyer_u} ({bname}) — {its_text} = {tot:.0f} BYN")
+            total_all += float(tot)
+
         notify_text = (
             f"🆕 <b>Новый заказ #{order_id}</b>\n\n"
-            f"👤 Имя: {data['name']}\n"
-            f"🆔 Юзер (указал): {data['buyer_username']}\n"
-            f"📲 Telegram отправителя: @{call.from_user.username or 'нет'} (ID: {call.from_user.id})\n"
-            f"📞 Телефон: {data['phone']}\n"
-            f"📍 Адрес: {data['address']}\n"
-            f"🕓 Время: {data['time_slot']}\n\n"
-            f"{items_text}\n\n"
-            f"💰 Итого: <b>{total:.0f} BYN</b>"
+            f"👤 {data['name']} | {data['buyer_username']}\n"
+            f"📲 TG: @{call.from_user.username or 'нет'}\n"
+            f"🕓 {data['time_slot']} | 📍 {PICKUP_PLACE}\n\n"
+            f"{items_text}\n"
+            f"💰 <b>{total:.0f} BYN</b>\n\n"
+            f"━━━━━━━━━━━━\n"
+            f"🕓 <b>Все заказы на {data['time_slot']} (сегодня):</b>\n\n"
+            + ("\n".join(all_lines) if all_lines else "—")
+            + f"\n\n💰 <b>Итого за {data['time_slot']}: {total_all:.0f} BYN</b>"
         )
-        # Отправляем админу по ID и/или по юзернейму (если ID=0, попробуем найти через сохранённые? Просто по ADMIN_ID)
-        if ADMIN_ID:
-            await bot.send_message(ADMIN_ID, notify_text, parse_mode="HTML")
+        await bot.send_message(ADMIN_ID, notify_text, parse_mode="HTML")
+
     await call.answer()
 
 
@@ -678,8 +622,8 @@ async def contacts_msg(message: Message):
     await message.answer(
         f"📞 <b>Контакты</b>\n\n"
         f"Админ / Поддержка: {SUPPORT_USERNAME}\n"
-        f"🚚 Доставка: {DELIVERY_INFO}\n"
-        f"🕓 Время доставки: {', '.join(DELIVERY_SLOTS)}\n"
+        f"📍 Самовывоз: {PICKUP_PLACE}\n"
+        f"🕓 Время: {', '.join(DELIVERY_SLOTS)}\n"
         f"💵 Оплата при получении",
         reply_markup=main_menu(message.from_user.id, message.from_user.username or ""),
         parse_mode="HTML"
@@ -692,17 +636,17 @@ async def admin_menu_msg(message: Message):
     if not is_admin(message.from_user):
         return
     await message.answer(
-        "⚙️ <b>Админ-панель</b> (@derrapo)\n\n"
+        "⚙️ <b>Админ-панель</b>\n\n"
         "📥 Добавить товар:\n"
         "<code>/add Название | Цена | Категория | Описание</code>\n"
         "Категории: <b>жижа</b>, <b>под-система</b>, <b>расходник</b>\n"
-        "Пример: <code>/add Vaporesso XROS 4 | 90 | под-система | Новая модель 1000mAh</code>\n\n"
-        "📋 Список товаров: <code>/list</code>\n"
-        "🗑 Удалить товар: <code>/del ID</code>\n"
-        "💲 Изменить цену: <code>/setprice ID Цена</code>\n"
-        "📦 Изменить остаток: <code>/setstock ID Кол-во</code>\n"
+        "Пример: <code>/add Vaporesso XROS 4 | 90 | под-система | Новая модель</code>\n\n"
+        "📋 Список: <code>/list</code>\n"
+        "🗑 Удалить: <code>/del ID</code>\n"
+        "💲 Цена: <code>/setprice ID Цена</code>\n"
+        "📦 Остаток: <code>/setstock ID Кол-во</code>\n"
         "🧾 Заказы: <code>/orders</code>\n"
-        "🔄 Статус заказа: <code>/orderstatus ID Статус</code>",
+        "🔄 Статус: <code>/orderstatus ID Статус</code>",
         parse_mode="HTML"
     )
 
@@ -778,18 +722,17 @@ async def admin_setstock(message: Message):
 @dp.message(F.from_user.username == ADMIN_USERNAME, Command("orders"))
 @dp.message(F.from_user.id == ADMIN_ID, Command("orders"))
 async def admin_orders(message: Message):
-    orders = await get_orders(10)
+    orders = await get_orders(15)
     if not orders:
         await message.answer("🧾 Заказов пока нет.")
         return
     text = "🧾 <b>Последние заказы:</b>\n\n"
-    for oid, uid, tg_u, buyer_u, name, phone, address, slot, items_json, total, status, created in orders:
+    for oid, uid, tg_u, buyer_u, name, slot, items_json, total, status, created in orders:
         items = json.loads(items_json)
         items_text = ", ".join(f"{i['name']}×{i['qty']}" for i in items)
         text += (
-            f"#{oid} | {name} | {buyer_u} | {phone} | {slot} | {total:.0f} BYN | {status}\n"
+            f"#{oid} | {name} | {buyer_u} | 🕓 {slot} | {total:.0f} BYN | {status}\n"
             f"   {items_text}\n"
-            f"   📍 {address}\n"
             f"   📲 TG: @{tg_u or 'нет'}\n\n"
         )
     await message.answer(text, parse_mode="HTML")
