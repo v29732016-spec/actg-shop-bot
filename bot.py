@@ -172,12 +172,30 @@ async def create_order(
         return order_id
 
 
+async def cancel_order(order_id: int, user_id: int):
+    """Отменяет заказ, возвращает товар на склад. Возвращает список items или None."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT user_id, status, items FROM orders WHERE id=?", (order_id,))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        owner, status, items_json = row
+        if owner != user_id or status != 'новый':
+            return None
+        items = json.loads(items_json)
+        for item in items:
+            await db.execute("UPDATE products SET stock = stock + ? WHERE id=?", (item["qty"], item["id"]))
+        await db.execute("UPDATE orders SET status='отменён' WHERE id=?", (order_id,))
+        await db.commit()
+        return items
+
+
 async def get_orders_by_slot_today(slot: str):
     today = datetime.now().strftime("%d.%m.%Y")
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
             "SELECT id, buyer_username, name, items, total FROM orders "
-            "WHERE time_slot=? AND created_at LIKE ? ORDER BY id",
+            "WHERE time_slot=? AND created_at LIKE ? AND status != 'отменён' ORDER BY id",
             (slot, f"{today}%")
         )
         return await cur.fetchall()
@@ -256,12 +274,15 @@ async def start(message: Message):
 
 @dp.callback_query(F.data == "menu")
 async def menu_cb(call: CallbackQuery):
-    await call.message.edit_text(
-        "👋 <b>Главное меню</b>\n\nВыбери действие на клавиатуре ниже 👇",
-        reply_markup=back_menu(),
-        parse_mode="HTML"
-    )
     await call.answer()
+    try:
+        await call.message.edit_text(
+            "👋 <b>Главное меню</b>\n\nВыбери действие на клавиатуре ниже 👇",
+            reply_markup=back_menu(),
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
 
 
 # ================== КАТАЛОГ ==================
@@ -307,15 +328,18 @@ async def catalog_msg(message: Message):
 
 @dp.callback_query(F.data == "catalog")
 async def catalog_cb(call: CallbackQuery):
-    await call.message.edit_text("Выбери категорию:", reply_markup=categories_kb())
     await call.answer()
+    try:
+        await call.message.edit_text("Выбери категорию:", reply_markup=categories_kb())
+    except Exception:
+        await call.message.answer("Выбери категорию:", reply_markup=categories_kb())
 
 
 @dp.callback_query(F.data.startswith("cat:"))
 async def cat_cb(call: CallbackQuery):
     category = call.data.split(":")[1]
-    await show_category(call.message, category, edit=True)
     await call.answer()
+    await show_category(call.message, category, edit=True)
 
 
 @dp.message(F.text == "📦 Ассортимент")
@@ -349,16 +373,27 @@ async def prod_cb(call: CallbackQuery):
         [InlineKeyboardButton(text="🧺 Корзина", callback_data="cart")],
         [InlineKeyboardButton(text="◀️ Назад", callback_data=f"cat:{cat}")],
     ])
-    await call.message.edit_text(
-        f"<b>{name}</b>\n"
-        f"💰 Цена: <b>{price:.0f} BYN</b>\n"
-        f"📂 Категория: {cat}\n"
-        f"📦 В наличии: {stock} шт.\n\n"
-        f"{desc or 'Без описания'}",
-        reply_markup=kb,
-        parse_mode="HTML"
-    )
     await call.answer()
+    try:
+        await call.message.edit_text(
+            f"<b>{name}</b>\n"
+            f"💰 Цена: <b>{price:.0f} BYN</b>\n"
+            f"📂 Категория: {cat}\n"
+            f"📦 В наличии: {stock} шт.\n\n"
+            f"{desc or 'Без описания'}",
+            reply_markup=kb,
+            parse_mode="HTML"
+        )
+    except Exception:
+        await call.message.answer(
+            f"<b>{name}</b>\n"
+            f"💰 Цена: <b>{price:.0f} BYN</b>\n"
+            f"📂 Категория: {cat}\n"
+            f"📦 В наличии: {stock} шт.\n\n"
+            f"{desc or 'Без описания'}",
+            reply_markup=kb,
+            parse_mode="HTML"
+        )
 
 
 # ================== КОРЗИНА ==================
@@ -392,8 +427,8 @@ async def cart_msg(message: Message):
 
 @dp.callback_query(F.data == "cart")
 async def cart_cb(call: CallbackQuery):
-    await show_cart(call.message, call.from_user.id, edit=True)
     await call.answer()
+    await show_cart(call.message, call.from_user.id, edit=True)
 
 
 async def show_cart(target, user_id: int, edit=False):
@@ -416,7 +451,10 @@ async def show_cart(target, user_id: int, edit=False):
         kb = cart_kb()
 
     if edit:
-        await target.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        try:
+            await target.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await target.answer(text, reply_markup=kb, parse_mode="HTML")
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -424,8 +462,11 @@ async def show_cart(target, user_id: int, edit=False):
 @dp.callback_query(F.data == "cart_clear")
 async def cart_clear(call: CallbackQuery):
     CARTS.pop(call.from_user.id, None)
-    await call.message.edit_text("🗑 Корзина очищена.", reply_markup=back_menu())
-    await call.answer()
+    await call.answer("Корзина очищена")
+    try:
+        await call.message.edit_text("🗑 Корзина очищена.", reply_markup=back_menu())
+    except Exception:
+        await call.message.answer("🗑 Корзина очищена.", reply_markup=back_menu())
 
 
 # ================== ОФОРМЛЕНИЕ ЗАКАЗА ==================
@@ -435,6 +476,7 @@ async def checkout_cb(call: CallbackQuery, state: FSMContext):
     if not cart:
         await call.answer("Корзина пуста", show_alert=True)
         return
+    await call.answer("Оформляем заказ...")
     await state.set_state(OrderFSM.name)
     await call.message.answer(
         "📝 <b>Оформление заказа</b>\n\nВведите ваше имя:",
@@ -443,14 +485,16 @@ async def checkout_cb(call: CallbackQuery, state: FSMContext):
         ),
         parse_mode="HTML"
     )
-    await call.answer()
 
 
 @dp.message(OrderFSM.name)
 async def process_name(message: Message, state: FSMContext):
     if message.text == "❌ Отмена":
         await state.clear()
-        await message.answer("Оформление отменено.", reply_markup=main_menu(message.from_user.id, message.from_user.username or ""))
+        await message.answer(
+            "Оформление отменено.",
+            reply_markup=main_menu(message.from_user.id, message.from_user.username or "")
+        )
         return
     if message.text in MENU_BUTTONS or message.text.startswith("/"):
         await message.answer("Введите имя текстом или нажмите «❌ Отмена».")
@@ -477,7 +521,10 @@ async def process_name(message: Message, state: FSMContext):
 async def process_username(message: Message, state: FSMContext):
     if message.text == "❌ Отмена":
         await state.clear()
-        await message.answer("Оформление отменено.", reply_markup=main_menu(message.from_user.id, message.from_user.username or ""))
+        await message.answer(
+            "Оформление отменено.",
+            reply_markup=main_menu(message.from_user.id, message.from_user.username or "")
+        )
         return
     if message.text in MENU_BUTTONS or message.text.startswith("/"):
         await message.answer("Введите @username или нажмите «❌ Отмена».")
@@ -499,6 +546,7 @@ async def process_username(message: Message, state: FSMContext):
 @dp.callback_query(OrderFSM.time, F.data.startswith("time:"))
 async def process_time(call: CallbackQuery, state: FSMContext):
     slot = call.data.split(":")[1]
+    await call.answer()
     await state.update_data(time_slot=slot)
     data = await state.get_data()
     cart = CARTS.get(call.from_user.id, {})
@@ -524,15 +572,19 @@ async def process_time(call: CallbackQuery, state: FSMContext):
     ])
     await call.message.edit_text("\n".join(lines), reply_markup=kb, parse_mode="HTML")
     await state.set_state(OrderFSM.confirm)
-    await call.answer()
 
 
 @dp.callback_query(OrderFSM.confirm, F.data == "order_confirm")
 async def order_confirm(call: CallbackQuery, state: FSMContext):
+    await call.answer("Обрабатываю заказ...")
+
     data = await state.get_data()
     cart = CARTS.get(call.from_user.id, {})
     if not cart:
-        await call.message.edit_text("Корзина пуста.", reply_markup=back_menu())
+        try:
+            await call.message.edit_text("Корзина пуста.", reply_markup=back_menu())
+        except Exception:
+            pass
         await state.clear()
         return
 
@@ -544,7 +596,14 @@ async def order_confirm(call: CallbackQuery, state: FSMContext):
             continue
         _, name, price, cat, desc, stock = row
         if stock < qty:
-            await call.message.edit_text(f"❌ Товара {name} осталось только {stock} шт. Измените количество.")
+            try:
+                await call.message.edit_text(
+                    f"❌ Товара {name} осталось только {stock} шт. Измените количество."
+                )
+            except Exception:
+                await call.message.answer(
+                    f"❌ Товара {name} осталось только {stock} шт. Измените количество."
+                )
             await state.clear()
             return
         items.append({"id": pid, "name": name, "qty": qty, "price": price})
@@ -562,58 +621,145 @@ async def order_confirm(call: CallbackQuery, state: FSMContext):
     CARTS.pop(call.from_user.id, None)
     await state.clear()
 
-    await call.message.edit_text(
+    confirm_text = (
         f"✅ <b>Заказ #{order_id} принят!</b>\n\n"
         f"💰 Сумма: <b>{total:.0f} BYN</b>\n"
         f"🕓 Время: <b>{data['time_slot']}</b>\n"
         f"📍 Место: <b>{PICKUP_PLACE}</b>\n"
         f"💵 Оплата при получении\n\n"
-        f"<b>Ожидаем вас на бассейне в {data['time_slot']}</b> 🏊",
-        reply_markup=main_menu(call.from_user.id, call.from_user.username or ""),
-        parse_mode="HTML"
+        f"<b>Ожидаем вас на бассейне в {data['time_slot']}</b> 🏊\n\n"
+        f"Что-то не так? Можешь изменить или отменить заказ кнопками ниже."
     )
+    order_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Изменить заказ", callback_data=f"edit_order:{order_id}")],
+        [InlineKeyboardButton(text="❌ Отменить заказ", callback_data=f"cancel_order:{order_id}")],
+    ])
+    menu_kb = main_menu(call.from_user.id, call.from_user.username or "")
 
-    # Уведомление админу: новый заказ + все заказы на это время сегодня
+    try:
+        await call.message.edit_text(confirm_text, reply_markup=order_kb, parse_mode="HTML")
+    except Exception:
+        await call.message.answer(confirm_text, reply_markup=order_kb, parse_mode="HTML")
+
+    # Возвращаем главное меню (reply-клавиатуру)
+    try:
+        await call.message.answer("👇 Выбери действие:", reply_markup=menu_kb)
+    except Exception:
+        pass
+
     if ADMIN_ID:
-        items_text = "\n".join(f"• {i['name']} × {i['qty']} = {i['price'] * i['qty']:.0f} BYN" for i in items)
-        slot_orders = await get_orders_by_slot_today(data["time_slot"])
+        try:
+            items_text = "\n".join(
+                f"• {i['name']} × {i['qty']} = {i['price'] * i['qty']:.0f} BYN"
+                for i in items
+            )
+            slot_orders = await get_orders_by_slot_today(data["time_slot"])
 
-        all_lines = []
-        total_all = 0.0
-        for oid, buyer_u, bname, items_json, tot in slot_orders:
-            its = json.loads(items_json)
-            its_text = ", ".join(f"{x['name']}×{x['qty']}" for x in its)
-            all_lines.append(f"#{oid} {buyer_u} ({bname}) — {its_text} = {tot:.0f} BYN")
-            total_all += float(tot)
+            all_lines = []
+            total_all = 0.0
+            for oid, buyer_u, bname, items_json, tot in slot_orders:
+                its = json.loads(items_json)
+                its_text = ", ".join(f"{x['name']}×{x['qty']}" for x in its)
+                all_lines.append(
+                    f"#{oid} {buyer_u} ({bname}) — {its_text} = {tot:.0f} BYN"
+                )
+                total_all += float(tot)
 
-        notify_text = (
-            f"🆕 <b>Новый заказ #{order_id}</b>\n\n"
-            f"👤 {data['name']} | {data['buyer_username']}\n"
-            f"📲 TG: @{call.from_user.username or 'нет'}\n"
-            f"🕓 {data['time_slot']} | 📍 {PICKUP_PLACE}\n\n"
-            f"{items_text}\n"
-            f"💰 <b>{total:.0f} BYN</b>\n\n"
-            f"━━━━━━━━━━━━\n"
-            f"🕓 <b>Все заказы на {data['time_slot']} (сегодня):</b>\n\n"
-            + ("\n".join(all_lines) if all_lines else "—")
-            + f"\n\n💰 <b>Итого за {data['time_slot']}: {total_all:.0f} BYN</b>"
-        )
-        await bot.send_message(ADMIN_ID, notify_text, parse_mode="HTML")
-
-    await call.answer()
+            notify_text = (
+                f"🆕 <b>Новый заказ #{order_id}</b>\n\n"
+                f"👤 {data['name']} | {data['buyer_username']}\n"
+                f"📲 TG: @{call.from_user.username or 'нет'}\n"
+                f"🕓 {data['time_slot']} | 📍 {PICKUP_PLACE}\n\n"
+                f"{items_text}\n"
+                f"💰 <b>{total:.0f} BYN</b>\n\n"
+                f"━━━━━━━━━━━━\n"
+                f"🕓 <b>Все заказы на {data['time_slot']} (сегодня):</b>\n\n"
+                + ("\n".join(all_lines) if all_lines else "—")
+                + f"\n\n💰 <b>Итого за {data['time_slot']}: {total_all:.0f} BYN</b>"
+            )
+            await bot.send_message(ADMIN_ID, notify_text, parse_mode="HTML")
+        except Exception as e:
+            logging.error(f"Ошибка отправки уведомления админу: {e}")
 
 
 @dp.callback_query(OrderFSM.confirm, F.data == "order_cancel")
 async def order_cancel(call: CallbackQuery, state: FSMContext):
+    await call.answer("Отменено")
     await state.clear()
-    await call.message.edit_text("❌ Заказ отменён.", reply_markup=back_menu())
-    await call.answer()
+    try:
+        await call.message.edit_text("❌ Заказ отменён.", reply_markup=back_menu())
+    except Exception:
+        await call.message.answer("❌ Заказ отменён.", reply_markup=back_menu())
+
+
+# ================== ИЗМЕНИТЬ / ОТМЕНИТЬ ЗАКАЗ ПОСЛЕ ПОДТВЕРЖДЕНИЯ ==================
+@dp.callback_query(F.data.startswith("edit_order:"))
+async def edit_order_cb(call: CallbackQuery):
+    order_id = int(call.data.split(":")[1])
+    items = await cancel_order(order_id, call.from_user.id)
+    if not items:
+        await call.answer("Нельзя изменить этот заказ", show_alert=True)
+        return
+
+    CARTS[call.from_user.id] = {it["id"]: it["qty"] for it in items}
+    await call.answer("Заказ отменён, корзина восстановлена")
+
+    try:
+        await call.message.edit_text(
+            "✏️ <b>Заказ отменён.</b>\n\n"
+            "Корзина восстановлена — измени состав и оформи заново:",
+            reply_markup=cart_kb(),
+            parse_mode="HTML"
+        )
+    except Exception:
+        await call.message.answer(
+            "✏️ <b>Заказ отменён.</b>\n\nКорзина восстановлена:",
+            reply_markup=cart_kb(),
+            parse_mode="HTML"
+        )
+
+
+@dp.callback_query(F.data.startswith("cancel_order:"))
+async def cancel_order_cb(call: CallbackQuery):
+    order_id = int(call.data.split(":")[1])
+    items = await cancel_order(order_id, call.from_user.id)
+    if not items:
+        await call.answer("Нельзя отменить этот заказ", show_alert=True)
+        return
+
+    await call.answer("Заказ отменён")
+    try:
+        await call.message.edit_text(
+            "❌ <b>Заказ отменён.</b>\n\nЖдём тебя в другой раз 🏊",
+            reply_markup=back_menu(),
+            parse_mode="HTML"
+        )
+    except Exception:
+        await call.message.answer(
+            "❌ <b>Заказ отменён.</b>",
+            reply_markup=back_menu(),
+            parse_mode="HTML"
+        )
+
+    if ADMIN_ID:
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"❌ <b>Заказ #{order_id} отменён</b>\n"
+                f"👤 Покупатель: @{call.from_user.username or 'нет'} ({call.from_user.id})",
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            logging.error(f"Ошибка уведомления об отмене: {e}")
 
 
 @dp.message(Command("cancel"))
 async def cancel_cmd(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("❌ Действие отменено.", reply_markup=main_menu(message.from_user.id, message.from_user.username or ""))
+    await message.answer(
+        "❌ Действие отменено.",
+        reply_markup=main_menu(message.from_user.id, message.from_user.username or "")
+    )
 
 
 # ================== КОНТАКТЫ ==================
