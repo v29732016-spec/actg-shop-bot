@@ -33,6 +33,35 @@ dp = Dispatcher(storage=MemoryStorage())
 CARTS = {}
 MENU_BUTTONS = ["🛒 Купить", "📦 Ассортимент", "🧺 Корзина", "📞 Контакты", "⚙️ Админка"]
 
+# Нормализация категорий (чтобы "Жижа", "жижи", "жидкость" становились "жижа")
+CATEGORY_MAP = {
+    "жижа": "жижа",
+    "жижи": "жижа",
+    "жидкость": "жижа",
+    "жидкости": "жижа",
+    "под-система": "под-система",
+    "под-системы": "под-система",
+    "подсистема": "под-система",
+    "подсистемы": "под-система",
+    "девайс": "под-система",
+    "устройство": "под-система",
+    "расходник": "расходник",
+    "расходники": "расходник",
+    "картридж": "расходник",
+    "испаритель": "расходник",
+}
+
+CATEGORY_TITLES = {
+    "жижа": "💨 Жижи",
+    "под-система": "🔋 Под-системы",
+    "расходник": "🔧 Расходники",
+}
+
+
+def normalize_category(cat: str) -> str:
+    c = (cat or "").strip().lower()
+    return CATEGORY_MAP.get(c, c)
+
 
 def is_admin(user) -> bool:
     if user.id == ADMIN_ID:
@@ -76,6 +105,13 @@ async def init_db():
                 await db.execute(f"ALTER TABLE orders ADD COLUMN {col}")
             except Exception:
                 pass
+
+        # нормализуем старые категории в товарах
+        cur = await db.execute("SELECT id, category FROM products")
+        for pid, c in await cur.fetchall():
+            nc = normalize_category(c)
+            if nc != c:
+                await db.execute("UPDATE products SET category=? WHERE id=?", (nc, pid))
         await db.commit()
 
         cur = await db.execute("SELECT COUNT(*) FROM products")
@@ -96,16 +132,26 @@ async def init_db():
             await db.commit()
 
 
+async def get_categories():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT DISTINCT category FROM products WHERE stock>0 AND TRIM(category) != '' ORDER BY category"
+        )
+        return [row[0] for row in await cur.fetchall()]
+
+
 async def get_products(category: str = None):
     async with aiosqlite.connect(DB_PATH) as db:
         if category and category != "all":
             cur = await db.execute(
-                "SELECT id, name, price, category, description, stock FROM products WHERE category=? AND stock>0 ORDER BY category, name",
-                (category,)
+                "SELECT id, name, price, category, description, stock FROM products "
+                "WHERE LOWER(TRIM(category)) = LOWER(?) AND stock > 0 ORDER BY name",
+                (category.strip(),)
             )
         else:
             cur = await db.execute(
-                "SELECT id, name, price, category, description, stock FROM products WHERE stock>0 ORDER BY category, name"
+                "SELECT id, name, price, category, description, stock FROM products "
+                "WHERE stock > 0 ORDER BY category, name"
             )
         return await cur.fetchall()
 
@@ -123,7 +169,7 @@ async def add_product(name: str, price: float, category: str, description: str =
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "INSERT INTO products (name, price, category, description) VALUES (?, ?, ?, ?)",
-            (name, price, category, description)
+            (name, price, normalize_category(category), description)
         )
         await db.commit()
 
@@ -173,7 +219,6 @@ async def create_order(
 
 
 async def cancel_order(order_id: int, user_id: int):
-    """Отменяет заказ, возвращает товар на склад. Возвращает список items или None."""
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT user_id, status, items FROM orders WHERE id=?", (order_id,))
         row = await cur.fetchone()
@@ -233,14 +278,14 @@ def back_menu():
     ])
 
 
-def categories_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💨 Жижи", callback_data="cat:жижа")],
-        [InlineKeyboardButton(text="🔋 Под-системы", callback_data="cat:под-система")],
-        [InlineKeyboardButton(text="🔧 Расходники", callback_data="cat:расходник")],
-        [InlineKeyboardButton(text="📦 Все товары", callback_data="cat:all")],
-        [InlineKeyboardButton(text="◀️ Назад", callback_data="menu")],
-    ])
+def categories_kb(categories):
+    kb = []
+    for c in categories:
+        title = CATEGORY_TITLES.get(c, f"📂 {c.capitalize()}")
+        kb.append([InlineKeyboardButton(text=title, callback_data=f"cat:{c}")])
+    kb.append([InlineKeyboardButton(text="📦 Все товары", callback_data="cat:all")])
+    kb.append([InlineKeyboardButton(text="◀️ Назад", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
 def cart_kb():
@@ -323,21 +368,24 @@ async def show_category(target, category: str, edit=False):
 
 @dp.message(F.text == "🛒 Купить")
 async def catalog_msg(message: Message):
-    await message.answer("Выбери категорию:", reply_markup=categories_kb())
+    cats = await get_categories()
+    await message.answer("Выбери категорию:", reply_markup=categories_kb(cats))
 
 
 @dp.callback_query(F.data == "catalog")
 async def catalog_cb(call: CallbackQuery):
     await call.answer()
+    cats = await get_categories()
+    kb = categories_kb(cats)
     try:
-        await call.message.edit_text("Выбери категорию:", reply_markup=categories_kb())
+        await call.message.edit_text("Выбери категорию:", reply_markup=kb)
     except Exception:
-        await call.message.answer("Выбери категорию:", reply_markup=categories_kb())
+        await call.message.answer("Выбери категорию:", reply_markup=kb)
 
 
 @dp.callback_query(F.data.startswith("cat:"))
 async def cat_cb(call: CallbackQuery):
-    category = call.data.split(":")[1]
+    category = call.data.split(":", 1)[1]
     await call.answer()
     await show_category(call.message, category, edit=True)
 
@@ -641,7 +689,6 @@ async def order_confirm(call: CallbackQuery, state: FSMContext):
     except Exception:
         await call.message.answer(confirm_text, reply_markup=order_kb, parse_mode="HTML")
 
-    # Возвращаем главное меню (reply-клавиатуру)
     try:
         await call.message.answer("👇 Выбери действие:", reply_markup=menu_kb)
     except Exception:
@@ -807,10 +854,10 @@ async def admin_add(message: Message):
             raise ValueError("мало частей")
         name = parts[0]
         price = float(parts[1].replace(",", "."))
-        category = parts[2]
+        category = normalize_category(parts[2])
         desc = parts[3] if len(parts) > 3 else ""
         await add_product(name, price, category, desc)
-        await message.answer(f"✅ Добавлено: {name} — {price:.0f} BYN ({category})")
+        await message.answer(f"✅ Добавлено: {name} — {price:.0f} BYN (категория: {category})")
     except Exception as e:
         await message.answer(
             f"❌ Ошибка: {e}\n"
